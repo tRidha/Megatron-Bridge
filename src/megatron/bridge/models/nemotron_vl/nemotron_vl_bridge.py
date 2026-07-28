@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import torch
 from megatron.core.activations import squared_relu
 
 from megatron.bridge.models import ColumnParallelMapping, RowParallelMapping
@@ -23,10 +24,53 @@ from megatron.bridge.models.conversion.param_mapping import (
     MambaConv1dMapping,
     MambaInProjMapping,
     QKVMapping,
+    ReplicatedMapping,
 )
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.nemotron_vl.modeling_nemotron_vl import NemotronVLModel
 from megatron.bridge.models.nemotron_vl.nemotron_vl_provider import NemotronVLModelProvider
+
+
+class RadioClassTokenMapping(ReplicatedMapping):
+    """Convert RADIO class tokens between HF and MCore's padded layout."""
+
+    def __init__(self, megatron_param: str, hf_param: str, *, hf_class_token_len: int = 10):
+        super().__init__(megatron_param=megatron_param, hf_param=hf_param)
+        self.hf_class_token_len = hf_class_token_len
+
+    def hf_to_megatron(self, hf_weights: torch.Tensor, megatron_module: torch.nn.Module) -> torch.Tensor:
+        if hf_weights.shape[0] != self.hf_class_token_len:
+            raise ValueError(
+                f"Expected {self.hf_class_token_len} HF RADIO class tokens, got shape {tuple(hf_weights.shape)}"
+            )
+
+        target_param = getattr(megatron_module, self.megatron_param.rsplit(".", 1)[-1])
+        target_class_token_len = target_param.shape[0]
+        if target_class_token_len < self.hf_class_token_len:
+            raise ValueError(
+                "MCore RADIO class-token dimension cannot be smaller than the HF checkpoint: "
+                f"{target_class_token_len} < {self.hf_class_token_len}"
+            )
+
+        if target_class_token_len > self.hf_class_token_len:
+            pad_shape = (target_class_token_len - self.hf_class_token_len, *hf_weights.shape[1:])
+            padding = torch.randn(pad_shape, device=hf_weights.device, dtype=hf_weights.dtype)
+            hf_weights = torch.cat((padding, hf_weights), dim=0)
+
+        return super().hf_to_megatron(hf_weights, megatron_module)
+
+    def megatron_to_hf(
+        self,
+        megatron_weights: torch.Tensor | None,
+        megatron_module: torch.nn.Module | None,
+    ) -> dict[str, torch.Tensor]:
+        hf_weights = super().megatron_to_hf(megatron_weights, megatron_module)
+        if not hf_weights:
+            return hf_weights
+
+        name = str(self.hf_param)
+        hf_weights[name] = hf_weights[name][-self.hf_class_token_len :]
+        return hf_weights
 
 
 @MegatronModelBridge.register_bridge(
@@ -41,7 +85,17 @@ class NemotronVLBridge(MegatronModelBridge):
     # Extend CONFIG_MAPPING with Nemotron-VL specific fields
     CONFIG_MAPPING = MegatronModelBridge.CONFIG_MAPPING + [
         # Mamba-specific fields
+        ("mamba_head_dim", "mamba_head_dim"),
+        ("mamba_num_heads", "mamba_num_heads"),
+        ("n_groups", "mamba_num_groups"),
+        ("ssm_state_size", "mamba_state_dim"),
         ("hybrid_override_pattern", "hybrid_layer_pattern"),
+        ("residual_in_fp32", "fp32_residual_connection"),
+        ("use_bias", "add_bias_linear"),
+        ("layer_norm_epsilon", "layernorm_epsilon"),
+        # MoE-specific fields
+        ("moe_latent_size", "moe_latent_size"),
+        ("moe_shared_expert_intermediate_size", "moe_shared_expert_intermediate_size"),
     ]
 
     # ------------------------------------------------------------------
@@ -60,6 +114,29 @@ class NemotronVLBridge(MegatronModelBridge):
 
         # Handle vocab size divisibility
         provider_kwargs["make_vocab_size_divisible_by"] = self.make_vocab_size_divisible_by(llm_config.vocab_size)
+
+        if hasattr(hf_config, "projector_hidden_size"):
+            provider_kwargs["vision_proj_ffn_hidden_size"] = hf_config.projector_hidden_size
+
+        is_moe_model = getattr(llm_config, "n_routed_experts", None) is not None
+        if is_moe_model:
+            # Despite the V2 architecture label, Nano 3B checkpoints use the
+            # Nemotron-6 MoE/token contract and processor-expanded media
+            # placeholders.
+            provider_kwargs["language_model_type"] = "nemotron6-moe"
+            provider_kwargs["image_token_index"] = getattr(hf_config, "img_context_token_id", 18)
+            provider_kwargs["img_start_token_id"] = 19
+            provider_kwargs["img_end_token_id"] = 20
+            provider_kwargs["tokenizer_type"] = "nemotron6-moe"
+            provider_kwargs["use_vision_backbone_fp8_arch"] = False
+            provider_kwargs["dynamic_resolution"] = True
+            provider_kwargs["vision_class_token_len"] = 10
+
+        vision_config = getattr(hf_config, "vision_config", None)
+        if vision_config is not None and getattr(vision_config, "separate_video_embedder", False):
+            provider_kwargs["separate_video_embedder"] = True
+            provider_kwargs["temporal_patch_dim"] = getattr(vision_config, "video_temporal_patch_size", 2)
+            provider_kwargs["temporal_ckpt_compat"] = True
 
         provider = NemotronVLModelProvider(**provider_kwargs)
 
@@ -82,9 +159,9 @@ class NemotronVLBridge(MegatronModelBridge):
     def mapping_registry(self) -> MegatronMappingRegistry:  # noqa: D401
         param_mappings = {
             # vision model
-            "llava_model.vision_model.class_token": "vision_model.radio_model.model.patch_generator.cls_token.token",
             "llava_model.vision_model.position_embeddings": "vision_model.radio_model.model.patch_generator.pos_embed",
             "llava_model.vision_model.embedder.weight": "vision_model.radio_model.model.patch_generator.embedder.weight",
+            "llava_model.vision_model.video_embedder.weight": "vision_model.radio_model.model.patch_generator.video_embedder.weight",
             # vision decoder
             "llava_model.vision_model.decoder.layers.*.self_attention.linear_proj.weight": "vision_model.radio_model.model.blocks.*.attn.proj.weight",
             "llava_model.vision_model.decoder.layers.*.self_attention.linear_proj.bias": "vision_model.radio_model.model.blocks.*.attn.proj.bias",
@@ -113,9 +190,24 @@ class NemotronVLBridge(MegatronModelBridge):
             # language decoder: attention
             "llava_model.language_model.decoder.layers.*.self_attention.linear_proj.weight": "language_model.backbone.layers.*.mixer.o_proj.weight",
             "llava_model.language_model.decoder.layers.*.self_attention.linear_qkv.layer_norm_weight": "language_model.backbone.layers.*.norm.weight",
+            # language decoder: moe
+            "llava_model.language_model.decoder.layers.*.pre_mlp_layernorm.weight": "language_model.backbone.layers.*.norm.weight",
+            "llava_model.language_model.decoder.layers.*.mlp.router.weight": "language_model.backbone.layers.*.mixer.gate.weight",
+            "llava_model.language_model.decoder.layers.*.mlp.router.expert_bias": "language_model.backbone.layers.*.mixer.gate.e_score_correction_bias",
+            "llava_model.language_model.decoder.layers.*.mlp.experts.linear_fc1.weight*": "language_model.backbone.layers.*.mixer.experts.*.up_proj.weight",
+            "llava_model.language_model.decoder.layers.*.mlp.experts.linear_fc2.weight*": "language_model.backbone.layers.*.mixer.experts.*.down_proj.weight",
+            "llava_model.language_model.decoder.layers.*.mlp.fc1_latent_proj.weight": "language_model.backbone.layers.*.mixer.fc1_latent_proj.weight",
+            "llava_model.language_model.decoder.layers.*.mlp.fc2_latent_proj.weight": "language_model.backbone.layers.*.mixer.fc2_latent_proj.weight",
+            "llava_model.language_model.decoder.layers.*.mlp.shared_experts.linear_fc1.weight": "language_model.backbone.layers.*.mixer.shared_experts.up_proj.weight",
+            "llava_model.language_model.decoder.layers.*.mlp.shared_experts.linear_fc2.weight": "language_model.backbone.layers.*.mixer.shared_experts.down_proj.weight",
         }
 
-        mapping_list = []
+        mapping_list = [
+            RadioClassTokenMapping(
+                megatron_param="llava_model.vision_model.class_token",
+                hf_param="vision_model.radio_model.model.patch_generator.cls_token.token",
+            )
+        ]
         # Convert each dictionary entry to AutoMapping(hf_param, megatron_param)
         for megatron_param, hf_param in param_mappings.items():
             mapping_list.append(AutoMapping(megatron_param=megatron_param, hf_param=hf_param))

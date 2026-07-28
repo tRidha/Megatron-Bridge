@@ -16,6 +16,7 @@ import copy
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from megatron.core import parallel_state
 from megatron.core.activations import fast_gelu, squared_relu
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.multimodal.llava_model import LLaVAModel
@@ -90,12 +91,31 @@ class NemotronVLModelProvider(HybridModelProvider):
     vision_model_type: str = "radio"
     language_model_type: str = "nemotron5-hybrid-12b"
 
+    vision_proj_ffn_hidden_size: int = 20480
+    image_token_index: int = 131072
+    img_start_token_id: int = 131073
+    img_end_token_id: int = 131074
+    tokenizer_type: str = "nemotron-h-5p5-reasoning"
+    use_vision_backbone_fp8_arch: bool = True
+    dynamic_resolution: bool = False
+    vision_class_token_len: int | None = None
+
+    radio_force_eval_mode: bool = False
+    radio_force_cpe_eval_mode: bool = False
+    radio_interpolate_only_cpe: bool = False
+    radio_cpe_aspect_ratio_select: bool = False
+    radio_disable_cpe: bool = False
+
+    temporal_patch_dim: int = 1
+    separate_video_embedder: bool = False
+    temporal_ckpt_compat: bool = False
+
     freeze_language_model: bool = False
     freeze_vision_model: bool = False
     freeze_vision_projection: bool = False
 
     def provide(self, pre_process=None, post_process=None, vp_stage=None):  # noqa: D401
-        """Assemble a full :class:`~megatron.core.models.multimodal.llava_model.LLaVAModel`."""
+        """Assemble the configured full multimodal model."""
 
         language_cfg = copy.deepcopy(self)
 
@@ -125,6 +145,8 @@ class NemotronVLModelProvider(HybridModelProvider):
         vision_cfg.normalization = "LayerNorm"
         vision_cfg.qk_layernorm = False
         vision_cfg.layernorm_epsilon = 1e-6
+        if self.vision_class_token_len is not None:
+            vision_cfg.class_token_len = self.vision_class_token_len
 
         vision_proj_cfg = copy.deepcopy(language_cfg)
         vision_proj_cfg.sequence_parallel = False
@@ -133,12 +155,14 @@ class NemotronVLModelProvider(HybridModelProvider):
         vision_proj_cfg.recompute_granularity = None
         vision_proj_cfg.recompute_method = None
         vision_proj_cfg.recompute_num_layers = None
-        vision_proj_cfg.ffn_hidden_size = 20480
+        vision_proj_cfg.ffn_hidden_size = self.vision_proj_ffn_hidden_size
         vision_proj_cfg.bias_activation_fusion = False
 
         language_spec = hybrid_stack_spec
         vision_spec = get_vit_layer_with_transformer_engine_spec()
         vision_proj_spec = copy.deepcopy(get_language_mlp_submodules(language_spec))
+
+        add_encoder = parallel_state.is_pipeline_first_stage() if self.pipeline_model_parallel_size > 1 else True
 
         llava_model = LLaVAModel(
             language_transformer_config=language_cfg,
@@ -156,18 +180,29 @@ class NemotronVLModelProvider(HybridModelProvider):
             language_position_embedding_type=self.position_embedding_type,
             pre_process=pre_process if pre_process is not None else True,
             post_process=post_process if post_process is not None else True,
-            add_encoder=True,
+            add_encoder=add_encoder,
             add_decoder=True,
             img_h=512,
             img_w=512,
             patch_dim=16,
             hybrid_layer_pattern=self.hybrid_layer_pattern,
-            image_token_index=131072,
+            image_token_index=self.image_token_index,
             pixel_shuffle=True,
             max_num_tiles=12,
-            tokenizer_type="nemotron-h-5p5-reasoning",
-            use_vision_backbone_fp8_arch=True,
+            tokenizer_type=self.tokenizer_type,
+            use_vision_backbone_fp8_arch=self.use_vision_backbone_fp8_arch,
+            dynamic_resolution=self.dynamic_resolution,
+            radio_force_eval_mode=self.radio_force_eval_mode,
+            radio_force_cpe_eval_mode=self.radio_force_cpe_eval_mode,
+            radio_interpolate_only_cpe=self.radio_interpolate_only_cpe,
+            radio_cpe_aspect_ratio_select=self.radio_cpe_aspect_ratio_select,
+            radio_disable_cpe=self.radio_disable_cpe,
+            temporal_patch_dim=self.temporal_patch_dim,
+            separate_video_embedder=self.separate_video_embedder,
+            temporal_ckpt_compat=self.temporal_ckpt_compat,
         )
+        llava_model.img_start_token_id = self.img_start_token_id
+        llava_model.img_end_token_id = self.img_end_token_id
 
         from megatron.bridge.models.nemotron_vl.modeling_nemotron_vl import NemotronVLModel
 

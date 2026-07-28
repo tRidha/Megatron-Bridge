@@ -15,35 +15,28 @@
 from typing import Optional
 
 import torch
-from megatron.core.models.multimodal.llava_model import LLaVAModel
 from megatron.core.transformer.module import MegatronModule
 
 from megatron.bridge.models.nemotron_vl.nemotron_vl_provider import NemotronVLModelProvider
 
 
 class NemotronVLModel(MegatronModule):
-    """A *stub* Megatron implementation of a Nemotron Vision-Language model.
-
-    At the moment the class only supports language-only forward passes.  Vision
-    inputs will raise ``NotImplementedError`` until a reference vision encoder
-    is open-sourced.
-    """
+    """Expose a Megatron vision-language implementation through the Bridge API."""
 
     def __init__(
         self,
         config: Optional["NemotronVLModelProvider"] = None,
         *,
-        llava_model: Optional[LLaVAModel] = None,
+        llava_model: Optional[torch.nn.Module] = None,
         pre_process: bool | None = True,
         post_process: bool | None = True,
         vp_stage: Optional[int] = None,
     ) -> None:
-        """Create a wrapper that exposes an existing :class:`LLaVAModel` via the
-        Bridge API.
+        """Create a wrapper that exposes an existing multimodal model via Bridge.
 
         Parameters:
         llava_model:
-            A fully-assembled instance of :class:`~megatron.core.models.multimodal.llava_model.LLaVAModel`.
+            A fully assembled MCore LLaVA or processor-expanded multimodal model.
         config:
             (Optional) The provider used to generate the model.  If omitted we
             fall back to ``llava_model.config``.
@@ -81,12 +74,24 @@ class NemotronVLModel(MegatronModule):
         if hasattr(self.llava_model, "set_input_tensor"):
             self.llava_model.set_input_tensor(input_tensor)
 
+    @property
+    def model_owns_packing(self) -> bool:
+        """Whether the wrapped model packs and CP-shards its own inputs."""
+
+        return bool(getattr(self.llava_model, "model_owns_packing", False))
+
+    @property
+    def model_owns_mtp_loss_mask_packing(self) -> bool:
+        """Whether model-owned packing also handles the MTP loss mask."""
+
+        return bool(getattr(self.llava_model, "model_owns_mtp_loss_mask_packing", False))
+
     # ---------------------------------------------------------------------
     # Forward
     # ---------------------------------------------------------------------
 
     def forward(self, *args, **kwargs):  # type: ignore[override]
-        """Delegate the forward pass to the wrapped :class:`LLaVAModel`."""
+        """Delegate the forward pass to the wrapped multimodal model."""
 
         return self.llava_model(*args, **kwargs)
 
